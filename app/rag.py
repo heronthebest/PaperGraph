@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from pypdf import PdfReader
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 UPLOADS_DIR = PROJECT_ROOT / "uploads"
+EXPORTS_DIR = PROJECT_ROOT / "exports"
 DEFAULT_INDEX_PATH = DATA_DIR / "index.json"
 
 
@@ -26,16 +28,27 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    llm_provider: str = "ollama"
-    ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_embed_model: str = "nomic-embed-text"
-    ollama_chat_model: str = "llama3.2"
+    llm_provider: str = "auto"  # "ollama" | "gemini" | "auto"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "llama3.2"
+    ollama_chat_model: str | None = None  # backward-compat alias for Day 2
+    ollama_embed_model: str = "nomic-embed-text"
+    ollama_timeout_seconds: float = 45.0
+    gemini_timeout_seconds: float = 60.0
 
     @property
     def normalized_ollama_url(self) -> str:
         return self.ollama_base_url.rstrip("/")
+
+    @property
+    def effective_ollama_model(self) -> str:
+        return (self.ollama_model or self.ollama_chat_model or "llama3.2").strip()
+
+    @property
+    def has_gemini_key(self) -> bool:
+        return bool((self.gemini_api_key or "").strip())
 
 
 settings = Settings()
@@ -84,11 +97,14 @@ def chunk_pages(
     pages: list[dict[str, Any]],
     filename: str,
     subject: str,
+    *,
+    doc_type: str = "notes",
     chunk_size: int = 800,
     chunk_overlap: int = 120,
 ) -> list[dict[str, Any]]:
-    """Chunk page-aware PDF text while preserving page number and metadata."""
+    """Chunk page-aware syllabus/notes PDF text while preserving page number and metadata."""
     normalized_subject = subject.strip()
+    normalized_doc_type = doc_type.strip().lower() or "notes"
     records: list[dict[str, Any]] = []
     chunk_idx = 0
 
@@ -105,6 +121,7 @@ def chunk_pages(
                     "id": f"{normalized_subject.lower().replace(' ', '_')}::{filename}::p{page_num}::c{chunk_idx}",
                     "filename": filename,
                     "subject": normalized_subject,
+                    "doc_type": normalized_doc_type,
                     "page": page_num,
                     "chunk_index": chunk_idx,
                     "text": piece,
@@ -208,17 +225,21 @@ def index_pdf(
     pdf_path: Path | str,
     subject: str,
     *,
+    doc_type: str = "notes",
     original_filename: str | None = None,
     chunk_size: int = 800,
     chunk_overlap: int = 120,
     index_path: Path | str = DEFAULT_INDEX_PATH,
 ) -> dict[str, Any]:
-    """Extract, chunk, embed, and store a PDF in the local JSON index."""
+    """Extract, chunk, embed, and store a syllabus/notes PDF in the local JSON index."""
     path = Path(pdf_path)
     filename = original_filename or path.name
     normalized_subject = subject.strip()
+    normalized_doc_type = doc_type.strip().lower() or "notes"
     if not normalized_subject:
         raise ValueError("subject must not be empty")
+    if normalized_doc_type not in {"syllabus", "notes"}:
+        raise ValueError("doc_type must be 'syllabus' or 'notes'.")
 
     pages = extract_pdf_pages(path)
     pages_with_text = sum(1 for p in pages if p.get("text"))
@@ -226,6 +247,7 @@ def index_pdf(
         pages,
         filename=filename,
         subject=normalized_subject,
+        doc_type=normalized_doc_type,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
     )
@@ -254,12 +276,101 @@ def index_pdf(
     return {
         "filename": filename,
         "subject": normalized_subject,
+        "doc_type": normalized_doc_type,
         "pages_total": len(pages),
         "pages_with_text": pages_with_text,
         "chunks_indexed": len(new_chunks),
         "total_chunks_in_index": len(updated),
         "index_path": str(saved_path),
     }
+
+
+def parse_question_bank(
+    raw_text: str,
+    default_marks: int = 2,
+) -> list[dict[str, Any]]:
+    """Parse pasted question-bank text into structured {id, question, marks (2|16), unit} items.
+
+    Supported line formats:
+      - "[2] Define a Riemann sum."
+      - "[16 | Unit II] Explain change of order of integration."
+      - "[Unit I | 2] State FTC."
+      - "Q1 (16 marks): Derive ..."
+      - Untagged line -> uses default_marks (must be 2 or 16)
+    Section headers like "Unit I" or "UNIT 2:" apply to subsequent lines until changed.
+    """
+    if default_marks not in (2, 16):
+        raise ValueError(f"Unsupported default_marks '{default_marks}'. Only 2 and 16 are supported.")
+
+    parsed: list[dict[str, Any]] = []
+    current_unit: str | None = None
+    q_idx = 1
+
+    unit_header_re = re.compile(r"^(unit\s+[ivx\d]+)\s*[:\-–]?\s*$", re.IGNORECASE)
+    bracket_re = re.compile(r"^\[([^\]]+)\]\s*(.+)$")
+    q_prefix_re = re.compile(
+        r"^(Q\d+)\s*(?:\((\d+)\s*(?:m|marks?)?\))?\s*[:\-–.]?\s*(.+)$",
+        re.IGNORECASE,
+    )
+
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        hdr_match = unit_header_re.match(line)
+        if hdr_match:
+            current_unit = hdr_match.group(1).strip()
+            continue
+
+        marks = default_marks
+        unit = current_unit
+        qid: str | None = None
+        question = line
+
+        bm = bracket_re.match(line)
+        if bm:
+            tags = [t.strip() for t in bm.group(1).split("|") if t.strip()]
+            question = bm.group(2).strip()
+            for tag in tags:
+                if re.fullmatch(r"\d+\s*(?:m|marks?)?", tag, re.IGNORECASE):
+                    num = int(re.match(r"(\d+)", tag).group(1))
+                    if num not in (2, 16):
+                        raise ValueError(
+                            f"Unsupported mark value [{num}] in line '{line}'. Only 2 and 16 marks are allowed."
+                        )
+                    marks = num
+                elif tag.lower().startswith("unit"):
+                    unit = tag
+                elif re.fullmatch(r"q\d+", tag, re.IGNORECASE):
+                    qid = tag.upper()
+        else:
+            qm = q_prefix_re.match(line)
+            if qm:
+                qid = qm.group(1).upper()
+                if qm.group(2):
+                    num = int(qm.group(2))
+                    if num not in (2, 16):
+                        raise ValueError(
+                            f"Unsupported mark value ({num}) in line '{line}'. Only 2 and 16 marks are allowed."
+                        )
+                    marks = num
+                question = qm.group(3).strip()
+
+        if not question:
+            continue
+
+        parsed.append(
+            {
+                "id": qid or f"Q{q_idx}",
+                "question": question,
+                "marks": marks,
+                "unit": unit,
+            }
+        )
+        q_idx += 1
+
+    return parsed
 
 
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
@@ -314,6 +425,7 @@ def retrieve(
                 "id": chunk.get("id", ""),
                 "filename": chunk.get("filename", ""),
                 "subject": chunk.get("subject", ""),
+                "doc_type": chunk.get("doc_type", "notes"),
                 "page": chunk.get("page"),
                 "chunk_index": chunk.get("chunk_index"),
                 "text": chunk.get("text", ""),
